@@ -20,6 +20,7 @@ Hivatalos oldal a **Szabó Benedek és a Galaxisok** zenekarnak. A nyilvános si
 2. A Next.js a REST API-t olvassa: `/wp-json/wp/v2/posts`.
 3. Vercel env: `WORDPRESS_URL=https://admin.galaxisok.hu`
 4. Publikálás után cache-frissítés: `POST https://galaxisok.hu/api/revalidate` headerrel `x-revalidate-secret: $WORDPRESS_REVALIDATE_SECRET`
+5. Ha a WordPress nem válaszol, az oldal az utolsó jó választ mutatja, amit az Upstash Redisben tárol (`KV_REST_API_URL`, `KV_REST_API_TOKEN`). Redis nélkül is megy az oldal, csak ez a tartalék nincs meg.
 
 ## Social
 

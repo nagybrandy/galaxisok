@@ -2,6 +2,8 @@
 // Headless WordPress REST client.
 // Editable pages: `rolunk` (bio), `kontakt` (contact), `fohir` (home title + link).
 
+import { createHash } from "node:crypto";
+
 import { unstable_cache } from "next/cache";
 
 const DEFAULT_WORDPRESS_URL = "https://admin.galaxisok.hu";
@@ -157,7 +159,13 @@ export type WpEditablePage = {
 };
 
 const WP_FETCH_ATTEMPTS = 5;
+const WP_ATTEMPT_TIMEOUT_MS = 12_000;
+// All attempts of one request together; a hung WordPress gives up after this.
+const WP_REQUEST_BUDGET_MS = 20_000;
 const WP_CACHE_SECONDS = 60;
+const SNAPSHOT_TIMEOUT_MS = 2_000;
+// A slower answer is not waited for when a snapshot can stand in.
+const SNAPSHOT_AFTER_MS = 4_000;
 
 function isEmptyWpResult(result: unknown): boolean {
   if (Array.isArray(result)) {
@@ -178,16 +186,138 @@ class WpEmptyResult extends Error {
   }
 }
 
+class WpUnavailable extends Error {
+  constructor(path: string) {
+    super(`WordPress did not answer ${path}`);
+  }
+}
+
+type SnapshotStore = {
+  url: string;
+  token: string;
+};
+
+// The last good answer of every call is kept in Upstash Redis. The Vercel
+// cache is not durable: it evicts entries a quiet site has not read lately,
+// and a miss while WordPress is down would render an empty page.
+function snapshotStore(): SnapshotStore | null {
+  const url = (
+    process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL
+  )?.trim();
+  const token = (
+    process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN
+  )?.trim();
+  if (!url || !token) {
+    return null;
+  }
+
+  return { url: url.replace(/\/$/, ""), token };
+}
+
+async function redisCommand(
+  store: SnapshotStore,
+  command: string[],
+): Promise<unknown> {
+  const response = await fetch(store.url, {
+    method: "POST",
+    cache: "no-store",
+    signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS),
+    headers: { Authorization: `Bearer ${store.token}` },
+    body: JSON.stringify(command),
+  });
+  if (!response.ok) {
+    throw new Error(`Snapshot store answered ${response.status}`);
+  }
+
+  const payload = (await response.json()) as { result?: unknown };
+  return payload.result ?? null;
+}
+
+// Preview builds may map posts differently, so each environment keeps its own.
+function snapshotKey(key: string, args: unknown[]): string {
+  const environment = process.env.VERCEL_ENV || "development";
+  return `galaxisok:wp:${environment}:${key}:${JSON.stringify(args)}`;
+}
+
+// Hash of the last snapshot this instance wrote, so an unchanged answer is not rewritten.
+const savedSnapshots = new Map<string, string>();
+
+async function saveSnapshots(entries: [key: string, value: unknown][]): Promise<void> {
+  const store = snapshotStore();
+  if (!store) {
+    return;
+  }
+
+  const changed = entries.flatMap(([key, value]) => {
+    const body = JSON.stringify(value);
+    const hash = createHash("sha1").update(body).digest("hex");
+    return savedSnapshots.get(key) === hash ? [] : [{ key, body, hash }];
+  });
+  if (changed.length === 0) {
+    return;
+  }
+
+  try {
+    await redisCommand(store, [
+      "MSET",
+      ...changed.flatMap(({ key, body }) => [key, body]),
+    ]);
+    for (const { key, hash } of changed) {
+      savedSnapshots.set(key, hash);
+    }
+  } catch (error) {
+    const keys = changed.map(({ key }) => key).join(", ");
+    console.error(`Could not save the WordPress snapshots ${keys}`, error);
+  }
+}
+
+async function loadSnapshot<Result>(key: string): Promise<Result | null> {
+  const store = snapshotStore();
+  if (!store) {
+    return null;
+  }
+
+  try {
+    const body = await redisCommand(store, ["GET", key]);
+    return typeof body === "string" ? (JSON.parse(body) as Result) : null;
+  } catch (error) {
+    console.error(`Could not read the WordPress snapshot ${key}`, error);
+    return null;
+  }
+}
+
+const SLOW = Symbol("slow");
+
+function slowAfter(ms: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const promise = new Promise<typeof SLOW>((resolve) => {
+    timer = setTimeout(() => resolve(SLOW), ms);
+  });
+  return { promise, cancel: () => clearTimeout(timer) };
+}
+
 // Caches successful WordPress answers only. A null or empty result throws
 // inside the cached scope, so Next keeps serving the last good value instead
 // of storing the failure; the caller then gets one uncached fresh attempt.
+// Every good answer is also saved as a snapshot. When the cache has nothing
+// and WordPress is down or slower than SNAPSHOT_AFTER_MS, the snapshot is
+// served, and `offline` covers a call that has never succeeded.
 function cacheWp<Args extends unknown[], Result>(
   key: string,
   fn: (...args: Args) => Promise<Result>,
+  offline?: (...args: NoInfer<Args>) => NoInfer<Result> | Promise<NoInfer<Result>>,
 ) {
+  const fresh = async (...args: Args): Promise<Result> => {
+    const result = await fn(...args);
+    if (result !== null && !isEmptyWpResult(result)) {
+      await saveSnapshots([[snapshotKey(key, args), result]]);
+    }
+    return result;
+  };
+
   const cached = unstable_cache(
     async (...args: Args): Promise<Result> => {
-      const result = await fn(...args);
+      const result = await fresh(...args);
       if (result === null || isEmptyWpResult(result)) {
         throw new WpEmptyResult();
       }
@@ -200,14 +330,56 @@ function cacheWp<Args extends unknown[], Result>(
     },
   );
 
-  return async (...args: Args): Promise<Result> => {
+  const live = async (...args: Args): Promise<Result> => {
     try {
       return await cached(...args);
     } catch (error) {
       if (!(error instanceof WpEmptyResult)) {
         throw error;
       }
-      return fn(...args);
+      return fresh(...args);
+    }
+  };
+
+  return async (...args: Args): Promise<Result> => {
+    const attempt = live(...args);
+    // The attempt may outlive the response; its failure must not go unhandled.
+    attempt.catch(() => {});
+    let snapshotChecked = false;
+
+    try {
+      const timer = slowAfter(SNAPSHOT_AFTER_MS);
+      const first = await Promise.race([attempt, timer.promise]).finally(
+        timer.cancel,
+      );
+      if (first !== SLOW) {
+        return first;
+      }
+
+      // The attempt keeps running, so the next visitor gets the fresh answer.
+      snapshotChecked = true;
+      const saved = await loadSnapshot<Result>(snapshotKey(key, args));
+      if (saved !== null) {
+        console.warn(`WordPress is slow; serving the saved ${key}`);
+        return saved;
+      }
+      return await attempt;
+    } catch (error) {
+      if (!(error instanceof WpUnavailable)) {
+        throw error;
+      }
+
+      if (!snapshotChecked) {
+        const saved = await loadSnapshot<Result>(snapshotKey(key, args));
+        if (saved !== null) {
+          console.warn(`WordPress is unavailable; serving the saved ${key}`);
+          return saved;
+        }
+      }
+      if (offline) {
+        return offline(...args);
+      }
+      throw error;
     }
   };
 }
@@ -355,17 +527,24 @@ function mapPost(post: WpPost): BlogPost {
   };
 }
 
-async function wpRequest(path: string): Promise<Response | null> {
+// Throws WpUnavailable when no attempt gets an answer within the budget, so a
+// dead WordPress is not mistaken for an empty list.
+async function wpRequest(path: string): Promise<Response> {
   const url = `${wordpressUrl()}${path}`;
   const slugLookup = /[?&]slug=/.test(path);
-  const timeoutMs = 12_000;
   const emptyRetries = slugLookup ? 2 : WP_FETCH_ATTEMPTS - 1;
+  const deadline = Date.now() + WP_REQUEST_BUDGET_MS;
 
   for (let attempt = 0; attempt < WP_FETCH_ATTEMPTS; attempt += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      break;
+    }
+
     try {
       const response = await fetch(url, {
         cache: "no-store",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(Math.min(WP_ATTEMPT_TIMEOUT_MS, remaining)),
         headers: {
           Accept: "application/json",
           "User-Agent": "Galaxisok/1.0",
@@ -394,15 +573,11 @@ async function wpRequest(path: string): Promise<Response | null> {
     }
   }
 
-  return null;
+  throw new WpUnavailable(path);
 }
 
-async function wpFetch<T>(path: string): Promise<T | null> {
+async function wpFetch<T>(path: string): Promise<T> {
   const response = await wpRequest(path);
-  if (!response) {
-    return null;
-  }
-
   return (await response.json()) as T;
 }
 
@@ -410,10 +585,6 @@ async function getCategoriesFresh(): Promise<BlogCategory[]> {
   const terms = await wpFetch<WpTerm[]>(
     "/wp-json/wp/v2/categories?per_page=50&hide_empty=true",
   );
-
-  if (!terms) {
-    return [];
-  }
 
   return terms
     .filter((term) => term.slug !== "uncategorized")
@@ -425,7 +596,7 @@ async function getCategoriesFresh(): Promise<BlogCategory[]> {
     }));
 }
 
-export const getCategories = cacheWp("wp-categories", getCategoriesFresh);
+export const getCategories = cacheWp("wp-categories", getCategoriesFresh, () => []);
 
 export const BLOG_PAGE_SIZE = 5;
 
@@ -450,24 +621,32 @@ async function categoryQuery(categorySlug?: string): Promise<string | null> {
   return `&categories=${match.id}`;
 }
 
+const POST_CACHE_KEY = "wp-post-slug-v2";
+
+// Every post a list brings is also saved under its own slug, so a post nobody
+// has opened yet still has a snapshot when WordPress goes down.
+function savePostSnapshots(posts: BlogPost[]): Promise<void> {
+  return saveSnapshots(
+    posts.map((post) => [snapshotKey(POST_CACHE_KEY, [post.slug]), post]),
+  );
+}
+
 async function getPostsFresh(categorySlug?: string): Promise<BlogPost[]> {
   const extra = await categoryQuery(categorySlug);
   if (extra === null) {
     return [];
   }
 
-  const posts = await wpFetch<WpPost[]>(
+  const rows = await wpFetch<WpPost[]>(
     `/wp-json/wp/v2/posts?_embed=1&per_page=100&status=publish${extra}`,
   );
 
-  if (!posts) {
-    return [];
-  }
-
-  return posts.map(mapPost);
+  const posts = rows.map(mapPost);
+  await savePostSnapshots(posts);
+  return posts;
 }
 
-export const getPosts = cacheWp("wp-posts", getPostsFresh);
+export const getPosts = cacheWp("wp-posts", getPostsFresh, () => []);
 
 async function getPostsPageFresh(
   categorySlug?: string,
@@ -484,50 +663,57 @@ async function getPostsPageFresh(
     `/wp-json/wp/v2/posts?_embed=1&per_page=${BLOG_PAGE_SIZE}&page=${safePage}&status=publish${extra}`,
   );
 
-  if (!response) {
-    return { posts: [], page: safePage, total: 0, totalPages: 0 };
-  }
-
   const rows = (await response.json()) as WpPost[];
   const total = Number(response.headers.get("X-WP-Total") ?? rows.length);
   const totalPages = Number(
     response.headers.get("X-WP-TotalPages") ??
       Math.max(1, Math.ceil(total / BLOG_PAGE_SIZE)),
   );
+  const posts = rows.map(mapPost);
+  await savePostSnapshots(posts);
 
   return {
-    posts: rows.map(mapPost),
+    posts,
     page: safePage,
     total,
     totalPages,
   };
 }
 
-export const getPostsPage = cacheWp("wp-posts-page", getPostsPageFresh);
+export const getPostsPage = cacheWp("wp-posts-page", getPostsPageFresh, () => ({
+  posts: [],
+  page: 1,
+  total: 0,
+  totalPages: 0,
+}));
 
 async function getPostBySlugFresh(slug: string): Promise<BlogPost | null> {
   const posts = await wpFetch<WpPost[]>(
     `/wp-json/wp/v2/posts?_embed=1&slug=${encodeURIComponent(slug)}&status=publish`,
   );
 
-  if (posts?.[0]) {
+  if (posts[0]) {
     return mapPost(posts[0]);
   }
 
+  // Cold WordPress can answer [] for a real slug; the full list may still have it.
   const listed = await getPosts();
-  const match = listed.find((post) => post.slug === slug);
-  if (match) {
-    return match;
-  }
-
-  if (posts === null && listed.length === 0) {
-    throw new Error("WordPress unavailable");
-  }
-
-  return null;
+  return listed.find((post) => post.slug === slug) ?? null;
 }
 
-export const getPostBySlug = cacheWp("wp-post-slug-v2", getPostBySlugFresh);
+// Offline, the post can still come from the saved blog list. Without it the
+// blog error page offers a retry instead of a 404.
+export const getPostBySlug = cacheWp(
+  POST_CACHE_KEY,
+  getPostBySlugFresh,
+  async (slug) => {
+    const match = (await getPosts()).find((post) => post.slug === slug);
+    if (!match) {
+      throw new WpUnavailable(`/blog/${slug}`);
+    }
+    return match;
+  },
+);
 
 function firstHref(html: string): string | null {
   const tagged = html.match(/href=["']([^"']+)["']/i);
@@ -567,7 +753,7 @@ async function getPageBySlugFresh(slug: string): Promise<WpEditablePage | null> 
   const pages = await wpFetch<WpPost[]>(
     `/wp-json/wp/v2/pages?slug=${encodeURIComponent(slug)}&_embed=1&status=publish`,
   );
-  const page = pages?.[0];
+  const page = pages[0];
   if (!page) {
     return null;
   }
@@ -588,7 +774,7 @@ async function getPageBySlugFresh(slug: string): Promise<WpEditablePage | null> 
   };
 }
 
-export const getPageBySlug = cacheWp("wp-page-slug", getPageBySlugFresh);
+export const getPageBySlug = cacheWp("wp-page-slug", getPageBySlugFresh, () => null);
 
 function clipHeadline(text: string, max = 200): string {
   const compact = text.replace(/\s+/g, " ").trim();
@@ -677,21 +863,25 @@ async function getFeaturedNewsFresh(): Promise<FeaturedNews> {
   const pages = await wpFetch<WpPost[]>(
     "/wp-json/wp/v2/pages?slug=fohir&status=publish",
   );
-  if (pages?.[0]) {
+  if (pages[0]) {
     return featuredNewsFromHomePage(pages[0]);
   }
 
   const named = await wpFetch<WpPost[]>(
     "/wp-json/wp/v2/posts?slug=fohir&status=publish",
   );
-  if (named?.[0]) {
+  if (named[0]) {
     return featuredNewsFrom(named[0], `/blog/${named[0].slug}`);
   }
 
   return null;
 }
 
-export const getFeaturedNews = cacheWp("wp-featured-news-v4", getFeaturedNewsFresh);
+export const getFeaturedNews = cacheWp(
+  "wp-featured-news-v4",
+  getFeaturedNewsFresh,
+  () => null,
+);
 
 function splitVenueCity(
   helyszin: string,
@@ -718,10 +908,6 @@ async function getConcertsFresh(): Promise<Concert[]> {
   const rows = await wpFetch<WpConcert[]>(
     "/wp-json/wp/v2/koncertek?per_page=50&status=publish",
   );
-
-  if (!rows) {
-    return [];
-  }
 
   return rows
     .map((row) => {
@@ -753,7 +939,7 @@ async function getConcertsFresh(): Promise<Concert[]> {
     });
 }
 
-export const getConcerts = cacheWp("wp-concerts", getConcertsFresh);
+export const getConcerts = cacheWp("wp-concerts", getConcertsFresh, () => []);
 
 function mapGalleryRow(row: WpPost): GalleryImage[] {
   const title = decodeEntities(stripHtml(row.title.rendered));
@@ -793,7 +979,7 @@ async function getGalleryImagesFresh(): Promise<GalleryImage[]> {
   const rows = await wpFetch<WpPost[]>(
     "/wp-json/wp/v2/galeria?_embed=1&per_page=40&status=publish",
   );
-  const fromCpt = (rows ?? []).flatMap(mapGalleryRow);
+  const fromCpt = rows.flatMap(mapGalleryRow);
 
   if (fromCpt.length > 0) {
     return fromCpt;
@@ -803,10 +989,10 @@ async function getGalleryImagesFresh(): Promise<GalleryImage[]> {
     "/wp-json/wp/v2/media?per_page=40&media_type=image",
   );
 
-  return (media ?? []).flatMap(mapGalleryMedia);
+  return media.flatMap(mapGalleryMedia);
 }
 
-export const getGalleryImages = cacheWp("wp-gallery", getGalleryImagesFresh);
+export const getGalleryImages = cacheWp("wp-gallery", getGalleryImagesFresh, () => []);
 
 export function formatHuDate(isoDate: string): string {
   return new Intl.DateTimeFormat("hu-HU", {

@@ -1,5 +1,7 @@
 // src/app/sitemap.ts
 // Static pages plus every published WordPress post.
+// A daily Vercel cron (vercel.json) requests it, which also refreshes the
+// saved copy of every post for WordPress outages.
 
 import type { MetadataRoute } from "next";
 
