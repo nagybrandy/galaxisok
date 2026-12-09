@@ -10,6 +10,7 @@ import {
 } from "@/components/concert-calendar";
 import { INNER_PAGE_TOUR } from "@/components/page-heading";
 import { PageShell } from "@/components/page-shell";
+import { isUpcomingConcert } from "@/lib/calendar";
 import { formatTourDate, getConcerts } from "@/lib/wordpress";
 
 export const dynamic = "force-dynamic";
@@ -21,7 +22,10 @@ export const metadata: Metadata = {
 };
 
 export default async function KoncertekPage() {
-  const concerts = await getConcerts();
+  // Past concerts are hidden even if they are still published in WordPress.
+  const concerts = (await getConcerts()).filter((concert) =>
+    isUpcomingConcert(concert),
+  );
 
   return (
     <PageShell>

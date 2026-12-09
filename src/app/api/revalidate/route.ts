@@ -1,10 +1,10 @@
 // src/app/api/revalidate/route.ts
 // WordPress webhook target. A matching secret refreshes the cached blog.
 
-import { revalidatePath, revalidateTag } from "next/cache";
+import { revalidatePath } from "next/cache";
 import { NextResponse } from "next/server";
 
-import { WORDPRESS_CACHE_TAG } from "@/lib/wordpress";
+import { markWordPressChanged } from "@/lib/wordpress";
 
 function isAuthorized(request: Request): boolean {
   const secret = process.env.WORDPRESS_REVALIDATE_SECRET;
@@ -25,7 +25,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: false }, { status: 401 });
   }
 
-  revalidateTag(WORDPRESS_CACHE_TAG, "max");
+  await markWordPressChanged();
   revalidatePath("/");
   revalidatePath("/blog");
   revalidatePath("/blog/[slug]", "page");

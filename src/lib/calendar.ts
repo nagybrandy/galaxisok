@@ -108,6 +108,15 @@ export function concertWindow(startsAt: string | null): {
   return { start, end: new Date(start.getTime() + DEFAULT_DURATION_MS) };
 }
 
+// Undated concerts stay listed; dated ones drop off once they are over.
+export function isUpcomingConcert(
+  concert: CalendarConcert,
+  now = Date.now(),
+): boolean {
+  const window = concertWindow(concert.startsAt);
+  return window === null || window.end.getTime() > now;
+}
+
 export const CALENDAR_EVENT_TITLE = "Galaxisok Koncert";
 
 export function eventTitle(): string {

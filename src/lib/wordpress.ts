@@ -2,13 +2,10 @@
 // Headless WordPress REST client.
 // Editable pages: `rolunk` (bio), `kontakt` (contact), `fohir` (home title + link).
 
-import { createHash } from "node:crypto";
-
-import { unstable_cache } from "next/cache";
+import { after } from "next/server";
+import { cache } from "react";
 
 const DEFAULT_WORDPRESS_URL = "https://admin.galaxisok.hu";
-
-export const WORDPRESS_CACHE_TAG = "wordpress";
 
 type WpRendered = {
   rendered: string;
@@ -162,29 +159,15 @@ const WP_FETCH_ATTEMPTS = 5;
 const WP_ATTEMPT_TIMEOUT_MS = 12_000;
 // All attempts of one request together; a hung WordPress gives up after this.
 const WP_REQUEST_BUDGET_MS = 20_000;
-const WP_CACHE_SECONDS = 60;
+// A saved answer younger than this is served without asking WordPress.
+const WP_FRESH_MS = 60_000;
 const SNAPSHOT_TIMEOUT_MS = 2_000;
-// A slower answer is not waited for when a snapshot can stand in.
+const SNAPSHOT_TTL_SECONDS = 60 * 60 * 24 * 30;
+// A slower answer is not waited for when a saved one can stand in.
 const SNAPSHOT_AFTER_MS = 4_000;
-
-function isEmptyWpResult(result: unknown): boolean {
-  if (Array.isArray(result)) {
-    return result.length === 0;
-  }
-
-  if (result && typeof result === "object" && "posts" in result) {
-    const page = result as BlogPostPage;
-    return page.posts.length === 0;
-  }
-
-  return false;
-}
-
-class WpEmptyResult extends Error {
-  constructor() {
-    super("WordPress returned no data");
-  }
-}
+// After WordPress fails a call, the saved answer goes out for this long
+// without asking again, so an outage slows one visitor, not every one.
+const WP_RETRY_AFTER_MS = 30_000;
 
 class WpUnavailable extends Error {
   constructor(path: string) {
@@ -197,9 +180,15 @@ type SnapshotStore = {
   token: string;
 };
 
-// The last good answer of every call is kept in Upstash Redis. The Vercel
-// cache is not durable: it evicts entries a quiet site has not read lately,
-// and a miss while WordPress is down would render an empty page.
+type Snapshot<Result> = {
+  savedAt: number;
+  value: Result;
+};
+
+// The last answer of every call is kept in Upstash Redis, which is the only
+// cache. Next's data cache is not used: Vercel evicts its entries on a quiet
+// site, and its background refresh is cut off when the function freezes
+// after a streamed response, so a stale entry was never replaced.
 function snapshotStore(): SnapshotStore | null {
   const url = (
     process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL
@@ -214,75 +203,139 @@ function snapshotStore(): SnapshotStore | null {
   return { url: url.replace(/\/$/, ""), token };
 }
 
-async function redisCommand(
+async function redisRequest(
   store: SnapshotStore,
-  command: string[],
+  path: string,
+  body: unknown,
 ): Promise<unknown> {
-  const response = await fetch(store.url, {
+  const response = await fetch(`${store.url}${path}`, {
     method: "POST",
     cache: "no-store",
     signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS),
     headers: { Authorization: `Bearer ${store.token}` },
-    body: JSON.stringify(command),
+    body: JSON.stringify(body),
   });
   if (!response.ok) {
     throw new Error(`Snapshot store answered ${response.status}`);
   }
 
-  const payload = (await response.json()) as { result?: unknown };
+  return response.json();
+}
+
+async function redisCommand(
+  store: SnapshotStore,
+  command: string[],
+): Promise<unknown> {
+  const payload = (await redisRequest(store, "", command)) as { result?: unknown };
   return payload.result ?? null;
 }
 
 // Preview builds may map posts differently, so each environment keeps its own.
-function snapshotKey(key: string, args: unknown[]): string {
-  const environment = process.env.VERCEL_ENV || "development";
-  return `galaxisok:wp:${environment}:${key}:${JSON.stringify(args)}`;
+function snapshotPrefix(): string {
+  return `galaxisok:wp:${process.env.VERCEL_ENV || "development"}`;
 }
 
-// Hash of the last snapshot this instance wrote, so an unchanged answer is not rewritten.
-const savedSnapshots = new Map<string, string>();
+function snapshotKey(key: string, args: unknown[]): string {
+  return `${snapshotPrefix()}:${key}:${JSON.stringify(args)}`;
+}
+
+// Set by the revalidate webhook; answers saved before it count as stale.
+function changedAtKey(): string {
+  return `${snapshotPrefix()}:changed-at`;
+}
 
 async function saveSnapshots(entries: [key: string, value: unknown][]): Promise<void> {
   const store = snapshotStore();
-  if (!store) {
+  if (!store || entries.length === 0) {
     return;
   }
 
-  const changed = entries.flatMap(([key, value]) => {
-    const body = JSON.stringify(value);
-    const hash = createHash("sha1").update(body).digest("hex");
-    return savedSnapshots.get(key) === hash ? [] : [{ key, body, hash }];
-  });
-  if (changed.length === 0) {
-    return;
-  }
+  const savedAt = Date.now();
+  const commands = entries.map(([key, value]) => [
+    "SET",
+    key,
+    JSON.stringify({ savedAt, value }),
+    "EX",
+    String(SNAPSHOT_TTL_SECONDS),
+  ]);
 
   try {
-    await redisCommand(store, [
-      "MSET",
-      ...changed.flatMap(({ key, body }) => [key, body]),
-    ]);
-    for (const { key, hash } of changed) {
-      savedSnapshots.set(key, hash);
+    const replies = (await redisRequest(store, "/pipeline", commands)) as {
+      error?: string;
+    }[];
+    const failed = replies.find((reply) => reply.error);
+    if (failed) {
+      throw new Error(failed.error);
     }
   } catch (error) {
-    const keys = changed.map(({ key }) => key).join(", ");
+    const keys = entries.map(([key]) => key).join(", ");
     console.error(`Could not save the WordPress snapshots ${keys}`, error);
   }
 }
 
-async function loadSnapshot<Result>(key: string): Promise<Result | null> {
+// Snapshots saved before timestamps were added hold the bare value; they
+// only stand in while WordPress is down or slow.
+function readSnapshot<Result>(parsed: unknown): Snapshot<Result> | null {
+  if (parsed === null) {
+    return null;
+  }
+  if (
+    typeof parsed === "object" &&
+    "savedAt" in parsed &&
+    "value" in parsed &&
+    typeof parsed.savedAt === "number"
+  ) {
+    return parsed as Snapshot<Result>;
+  }
+  return { savedAt: 0, value: parsed as Result };
+}
+
+async function loadSnapshot<Result>(
+  key: string,
+): Promise<{ value: Result; fresh: boolean } | null> {
   const store = snapshotStore();
   if (!store) {
     return null;
   }
 
   try {
-    const body = await redisCommand(store, ["GET", key]);
-    return typeof body === "string" ? (JSON.parse(body) as Result) : null;
+    const reply = await redisCommand(store, ["MGET", key, changedAtKey()]);
+    const [body, changedAt] = Array.isArray(reply) ? reply : [];
+    if (typeof body !== "string") {
+      return null;
+    }
+
+    const snapshot = readSnapshot<Result>(JSON.parse(body));
+    if (!snapshot) {
+      return null;
+    }
+    return {
+      value: snapshot.value,
+      fresh:
+        Date.now() - snapshot.savedAt < WP_FRESH_MS &&
+        snapshot.savedAt > Number(changedAt ?? 0),
+    };
   } catch (error) {
     console.error(`Could not read the WordPress snapshot ${key}`, error);
     return null;
+  }
+}
+
+// Called by the revalidate webhook after a WordPress edit, so the next
+// request asks WordPress instead of serving a saved answer.
+export async function markWordPressChanged(): Promise<void> {
+  const store = snapshotStore();
+  if (store) {
+    await redisCommand(store, ["SET", changedAtKey(), String(Date.now())]);
+  }
+}
+
+// Keeps the function alive until the task ends, even after the response.
+function finishAfterResponse(task: Promise<unknown>): void {
+  try {
+    after(task);
+  } catch {
+    // Outside a request there is no response to outlive.
   }
 }
 
@@ -296,58 +349,48 @@ function slowAfter(ms: number) {
   return { promise, cancel: () => clearTimeout(timer) };
 }
 
-// Caches successful WordPress answers only. A null or empty result throws
-// inside the cached scope, so Next keeps serving the last good value instead
-// of storing the failure; the caller then gets one uncached fresh attempt.
-// Every good answer is also saved as a snapshot. When the cache has nothing
-// and WordPress is down or slower than SNAPSHOT_AFTER_MS, the snapshot is
-// served, and `offline` covers a call that has never succeeded.
+// Per saved answer: when this instance may ask WordPress for it again.
+const retryAt = new Map<string, number>();
+
+// Serves WordPress answers from the snapshot store. A saved answer younger
+// than WP_FRESH_MS goes out as is; an older one is asked from WordPress
+// first. When WordPress is down or slower than SNAPSHOT_AFTER_MS, the saved
+// answer stands in, and `offline` covers a call that has never succeeded.
+// Calls are shared within one request, so metadata and page ask only once.
 function cacheWp<Args extends unknown[], Result>(
   key: string,
   fn: (...args: Args) => Promise<Result>,
   offline?: (...args: NoInfer<Args>) => NoInfer<Result> | Promise<NoInfer<Result>>,
 ) {
-  const fresh = async (...args: Args): Promise<Result> => {
+  const refresh = async (...args: Args): Promise<Result> => {
     const result = await fn(...args);
-    if (result !== null && !isEmptyWpResult(result)) {
-      await saveSnapshots([[snapshotKey(key, args), result]]);
-    }
+    await saveSnapshots([[snapshotKey(key, args), result]]);
     return result;
   };
 
-  const cached = unstable_cache(
-    async (...args: Args): Promise<Result> => {
-      const result = await fresh(...args);
-      if (result === null || isEmptyWpResult(result)) {
-        throw new WpEmptyResult();
-      }
-      return result;
-    },
-    [key],
-    {
-      revalidate: WP_CACHE_SECONDS,
-      tags: [WORDPRESS_CACHE_TAG],
-    },
-  );
-
-  const live = async (...args: Args): Promise<Result> => {
-    try {
-      return await cached(...args);
-    } catch (error) {
-      if (!(error instanceof WpEmptyResult)) {
-        throw error;
-      }
-      return fresh(...args);
+  return cache(async (...args: Args): Promise<Result> => {
+    const savedKey = snapshotKey(key, args);
+    const saved = await loadSnapshot<Result>(savedKey);
+    if (saved && (saved.fresh || Date.now() < (retryAt.get(savedKey) ?? 0))) {
+      return saved.value;
     }
-  };
 
-  return async (...args: Args): Promise<Result> => {
-    const attempt = live(...args);
+    const attempt = refresh(...args);
     // The attempt may outlive the response; its failure must not go unhandled.
-    attempt.catch(() => {});
-    let snapshotChecked = false;
+    attempt.then(
+      () => retryAt.delete(savedKey),
+      (error) => {
+        if (saved && error instanceof WpUnavailable) {
+          retryAt.set(savedKey, Date.now() + WP_RETRY_AFTER_MS);
+        }
+      },
+    );
 
     try {
+      if (!saved) {
+        return await attempt;
+      }
+
       const timer = slowAfter(SNAPSHOT_AFTER_MS);
       const first = await Promise.race([attempt, timer.promise]).finally(
         timer.cancel,
@@ -356,32 +399,24 @@ function cacheWp<Args extends unknown[], Result>(
         return first;
       }
 
-      // The attempt keeps running, so the next visitor gets the fresh answer.
-      snapshotChecked = true;
-      const saved = await loadSnapshot<Result>(snapshotKey(key, args));
-      if (saved !== null) {
-        console.warn(`WordPress is slow; serving the saved ${key}`);
-        return saved;
-      }
-      return await attempt;
+      // The attempt still saves its answer for the next visitor.
+      finishAfterResponse(attempt);
+      console.warn(`WordPress is slow; serving the saved ${key}`);
+      return saved.value;
     } catch (error) {
       if (!(error instanceof WpUnavailable)) {
         throw error;
       }
-
-      if (!snapshotChecked) {
-        const saved = await loadSnapshot<Result>(snapshotKey(key, args));
-        if (saved !== null) {
-          console.warn(`WordPress is unavailable; serving the saved ${key}`);
-          return saved;
-        }
+      if (saved) {
+        console.warn(`WordPress is unavailable; serving the saved ${key}`);
+        return saved.value;
       }
       if (offline) {
         return offline(...args);
       }
       throw error;
     }
-  };
+  });
 }
 
 function wordpressUrl(): string {
@@ -598,7 +633,7 @@ async function getCategoriesFresh(): Promise<BlogCategory[]> {
 
 export const getCategories = cacheWp("wp-categories", getCategoriesFresh, () => []);
 
-export const BLOG_PAGE_SIZE = 5;
+export const BLOG_PAGE_SIZE = 20;
 
 export type BlogPostPage = {
   posts: BlogPost[];
